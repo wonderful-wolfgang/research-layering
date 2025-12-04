@@ -1,6 +1,7 @@
 from typing import Optional, List, Dict, Any
 import os
 import tempfile
+import json
 from uuid import uuid4
 
 from fastapi import (
@@ -60,13 +61,13 @@ def index():
       margin-left: 8px;
       font-size: 14px;
     }
-    #result {
+    #manualResultContainer {
       margin-top: 20px;
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
       gap: 16px;
     }
-    #result img {
+    #manualResultContainer img {
       max-width: 100%;
       border: 1px solid #ccc;
     }
@@ -78,11 +79,40 @@ def index():
       font-weight: 500;
       font-size: 14px;
     }
-    #autoLayerControls {
-      margin-top: 15px;
+    #toolControls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 6px;
+      flex-wrap: wrap;
+    }
+    .tool-btn {
+      border: 1px solid #ccc;
+      padding: 4px 10px;
+      border-radius: 4px;
+      background: #f5f5f5;
+      font-size: 13px;
+    }
+    .tool-btn.active {
+      background: #2563eb;
+      color: white;
+      border-color: #2563eb;
+    }
+    button {
+      cursor: pointer;
+    }
+    #helpBox, #helpPoints, #helpAuto {
+      font-size: 13px;
+      color: #444;
+      margin-top: 4px;
+    }
+    #pointInfo {
+      font-size: 12px;
+      color: #444;
+      margin-left: 8px;
     }
     #autoLayersContainer {
-      margin-top: 15px;
+      margin-top: 20px;
       border-top: 1px solid #ddd;
       padding-top: 10px;
     }
@@ -107,13 +137,42 @@ def index():
       border: 1px solid #eee;
       background: #fafafa;
     }
-    button {
+    #autoTagsPanel {
+      margin-top: 6px;
+      font-size: 13px;
+    }
+    #tagInput {
+      font-size: 12px;
+      padding: 2px 4px;
+      width: 200px;
+    }
+    #tagList {
+      margin-top: 6px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .tag-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: #e5e7eb;
+      font-size: 12px;
+    }
+    .tag-pill button {
+      border: none;
+      background: transparent;
       cursor: pointer;
+      padding: 0;
+      font-size: 12px;
+      line-height: 1;
     }
   </style>
 </head>
 <body>
-  <h1>SAM2 + Florence-2 Smart Layering Demo</h1>
+  <h1>SAM2 Smart Layering Demo</h1>
 
   <div id="controls">
     <div id="topRow">
@@ -131,38 +190,66 @@ def index():
       </label>
     </div>
 
+    <div id="toolControls">
+      <strong>Tool:</strong>
+      <button type="button" class="tool-btn active" data-tool="box">Box</button>
+      <button type="button" class="tool-btn" data-tool="points">Multi-point</button>
+      <button type="button" class="tool-btn" data-tool="auto">Auto</button>
+      <button id="runPointsBtn" style="display:none;">Run point segmentation</button>
+      <span id="pointInfo"></span>
+    </div>
+
+    <div id="helpBox">
+      <strong>Box mode:</strong> drag a rectangle on the image to segment that region.
+    </div>
+    <div id="helpPoints" style="display:none;">
+      <strong>Multi-point mode:</strong> click to add <span style="color:green">foreground</span> points;
+      Ctrl/Alt/Cmd-click to add <span style="color:red">background</span> points, then hit "Run point segmentation".
+    </div>
+    <div id="helpAuto" style="display:none;">
+      <strong>Auto mode:</strong> add tags like "dogs", "face", "person" to detect specific things, then click "Auto-detect layers".
+      If you leave tags empty, it will propose all detected objects.
+    </div>
+
     <div>
-      <strong>Instructions:</strong>
-      <ul>
-        <li>Either load from URL or pick a file.</li>
-        <li>Drag a box over the image to segment that region (manual mode).</li>
-        <li>Or click "Auto-detect layers" to propose object layers (smart mode).</li>
-      </ul>
       <span id="status"></span>
     </div>
   </div>
 
   <canvas id="imageCanvas"></canvas>
 
-  <div id="result">
+  <div id="manualResultContainer">
     <div>
-      <h2>Masked / Cutout (manual box)</h2>
+      <h2>Masked / Cutout (manual)</h2>
       <img id="maskedImage" alt="Masked segmentation will appear here" />
     </div>
     <div>
-      <h2>Raw Mask (manual box)</h2>
+      <h2>Raw Mask (manual)</h2>
       <img id="rawImage" alt="Raw mask segmentation will appear here" />
     </div>
   </div>
 
   <div id="objectLabel"></div>
 
-  <div id="autoLayerControls">
-    <button id="autoLayersBtn">Auto-detect layers</button>
-  </div>
+  <div id="autoLayersContainer" style="display:none;">
+    <div id="autoTagsPanel">
+      <div>
+        <input
+          type="text"
+          id="tagInput"
+          placeholder="Add tag (e.g. dogs, face, person)"
+        />
+        <button id="addTagBtn">Add tag</button>
+        <span style="font-size:11px; color:#555;">(up to 10 tags)</span>
+      </div>
+      <div id="tagList"></div>
+    </div>
 
-  <div id="autoLayersContainer">
-    <h2>Auto Layer Candidates</h2>
+    <div style="margin-top:8px;">
+      <button id="autoLayersBtn">Auto-detect layers</button>
+    </div>
+
+    <h2 style="margin-top:12px;">Auto Layer Candidates</h2>
     <div id="autoLayersList"></div>
   </div>
 
@@ -177,14 +264,32 @@ def index():
     const rawImage = document.getElementById("rawImage");
     const objectLabelEl = document.getElementById("objectLabel");
 
+    const manualResultContainer = document.getElementById("manualResultContainer");
+    const helpBox = document.getElementById("helpBox");
+    const helpPoints = document.getElementById("helpPoints");
+    const helpAuto = document.getElementById("helpAuto");
+
+    const runPointsBtn = document.getElementById("runPointsBtn");
+    const pointInfo = document.getElementById("pointInfo");
+
+    const autoLayersContainer = document.getElementById("autoLayersContainer");
     const autoLayersBtn = document.getElementById("autoLayersBtn");
     const autoLayersList = document.getElementById("autoLayersList");
 
+    const tagInput = document.getElementById("tagInput");
+    const addTagBtn = document.getElementById("addTagBtn");
+    const tagList = document.getElementById("tagList");
+
     let img = null;
-    let uploadedFile = null; // keep reference to chosen file
+    let uploadedFile = null; // chosen file
     let isDrawing = false;
     let startX = 0;
     let startY = 0;
+    let currentTool = "box"; // "box" | "points" | "auto"
+
+    // Point prompts for SAM2: [{x, y, label}] (label: 1=FG, 0=BG)
+    let pointPrompts = [];
+    let tags = [];
 
     function clearStatus() {
       statusEl.textContent = "";
@@ -192,6 +297,16 @@ def index():
 
     function setStatus(text) {
       statusEl.textContent = text;
+    }
+
+    function updatePointInfo() {
+      const fg = pointPrompts.filter(p => p.label === 1).length;
+      const bg = pointPrompts.filter(p => p.label === 0).length;
+      if (currentTool === "points") {
+        pointInfo.textContent = `Points – FG: ${fg}, BG: ${bg}`;
+      } else {
+        pointInfo.textContent = "";
+      }
     }
 
     function drawBaseImage() {
@@ -202,6 +317,68 @@ def index():
       ctx.drawImage(img, 0, 0);
     }
 
+    function drawBaseImageAndPoints() {
+      drawBaseImage();
+      if (!img) return;
+      if (currentTool === "points") {
+        pointPrompts.forEach(p => {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 4, 0, 2 * Math.PI);
+          ctx.fillStyle = p.label === 1 ? "lime" : "red";
+          ctx.fill();
+          ctx.strokeStyle = "black";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        });
+      }
+    }
+
+    function getCanvasCoords(e) {
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = canvas.width / rect.width;
+      const scaleY = canvas.height / rect.height;
+      const x = (e.clientX - rect.left) * scaleX;
+      const y = (e.clientY - rect.top) * scaleY;
+      return { x, y };
+    }
+
+    function updateToolUI() {
+      const buttons = document.querySelectorAll(".tool-btn");
+      buttons.forEach(btn => {
+        const t = btn.getAttribute("data-tool");
+        btn.classList.toggle("active", t === currentTool);
+      });
+
+      // Show/hide manual vs auto areas
+      if (currentTool === "auto") {
+        manualResultContainer.style.display = "none";
+        autoLayersContainer.style.display = "block";
+      } else {
+        manualResultContainer.style.display = "grid";
+        autoLayersContainer.style.display = "none";
+      }
+
+      helpBox.style.display = currentTool === "box" ? "block" : "none";
+      helpPoints.style.display = currentTool === "points" ? "block" : "none";
+      helpAuto.style.display = currentTool === "auto" ? "block" : "none";
+
+      runPointsBtn.style.display = currentTool === "points" ? "inline-block" : "none";
+
+      updatePointInfo();
+      drawBaseImageAndPoints();
+    }
+
+    // Tool switching
+    document.querySelectorAll(".tool-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const t = btn.getAttribute("data-tool");
+        if (t && t !== currentTool) {
+          currentTool = t;
+          updateToolUI();
+        }
+      });
+    });
+
     // Load image from URL into canvas
     loadImageBtn.addEventListener("click", () => {
       clearStatus();
@@ -210,15 +387,16 @@ def index():
         alert("Please enter an image URL.");
         return;
       }
-      // Clear any previous uploaded file
       uploadedFile = null;
       fileInput.value = "";
 
       img = new Image();
       img.crossOrigin = "anonymous";
       img.onload = () => {
-        drawBaseImage();
-        setStatus("Image loaded from URL. Drag a box on the image to segment.");
+        pointPrompts = [];
+        updatePointInfo();
+        drawBaseImageAndPoints();
+        setStatus("Image loaded from URL.");
       };
       img.onerror = () => {
         alert("Failed to load image. Check the URL or CORS.");
@@ -232,14 +410,16 @@ def index():
       const file = e.target.files[0];
       if (!file) return;
 
-      uploadedFile = file; // we keep this to send to backend later
-      imageUrlInput.value = ""; // clear URL, we're using file now
+      uploadedFile = file;
+      imageUrlInput.value = "";
 
       const fileUrl = URL.createObjectURL(file);
       img = new Image();
       img.onload = () => {
-        drawBaseImage();
-        setStatus("Image loaded from file. Drag a box on the image to segment.");
+        pointPrompts = [];
+        updatePointInfo();
+        drawBaseImageAndPoints();
+        setStatus("Image loaded from file.");
         URL.revokeObjectURL(fileUrl);
       };
       img.onerror = () => {
@@ -249,50 +429,117 @@ def index():
       img.src = fileUrl;
     });
 
-    // Mouse events to draw the selection box (manual SAM2)
+    // Canvas mouse events
     canvas.addEventListener("mousedown", (e) => {
       if (!img) return;
-      const rect = canvas.getBoundingClientRect();
-      startX = e.clientX - rect.left;
-      startY = e.clientY - rect.top;
-      isDrawing = true;
+
+      if (currentTool === "box") {
+        const { x, y } = getCanvasCoords(e);
+        startX = x;
+        startY = y;
+        isDrawing = true;
+      } else if (currentTool === "points") {
+        const { x, y } = getCanvasCoords(e);
+        const label = (e.altKey || e.metaKey || e.ctrlKey) ? 0 : 1;
+        pointPrompts.push({ x: Math.round(x), y: Math.round(y), label });
+        updatePointInfo();
+        drawBaseImageAndPoints();
+      }
     });
 
     canvas.addEventListener("mousemove", (e) => {
-      if (!isDrawing || !img) return;
-      const rect = canvas.getBoundingClientRect();
-      const currentX = e.clientX - rect.left;
-      const currentY = e.clientY - rect.top;
+      if (!img) return;
+      if (currentTool === "box" && isDrawing) {
+        const { x: currentX, y: currentY } = getCanvasCoords(e);
 
-      drawBaseImage();
+        drawBaseImageAndPoints();
 
-      const w = currentX - startX;
-      const h = currentY - startY;
+        const w = currentX - startX;
+        const h = currentY - startY;
 
-      ctx.strokeStyle = "red";
-      ctx.lineWidth = 2;
-      ctx.strokeRect(startX, startY, w, h);
+        ctx.strokeStyle = "red";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(startX, startY, w, h);
+      }
     });
 
     canvas.addEventListener("mouseup", (e) => {
-      if (!isDrawing || !img) return;
-      isDrawing = false;
+      if (!img) return;
+      if (currentTool === "box" && isDrawing) {
+        isDrawing = false;
 
-      const rect = canvas.getBoundingClientRect();
-      const endX = e.clientX - rect.left;
-      const endY = e.clientY - rect.top;
+        const { x: endX, y: endY } = getCanvasCoords(e);
 
-      const x_min = Math.round(Math.min(startX, endX));
-      const x_max = Math.round(Math.max(startX, endX));
-      const y_min = Math.round(Math.min(startY, endY));
-      const y_max = Math.round(Math.max(startY, endY));
+        const x_min = Math.round(Math.min(startX, endX));
+        const x_max = Math.round(Math.max(startX, endX));
+        const y_min = Math.round(Math.min(startY, endY));
+        const y_max = Math.round(Math.max(startY, endY));
 
-      // Prepare multipart form data for /segment
+        const fd = new FormData();
+        fd.append("x_min", String(x_min));
+        fd.append("y_min", String(y_min));
+        fd.append("x_max", String(x_max));
+        fd.append("y_max", String(y_max));
+
+        const url = imageUrlInput.value.trim();
+        if (uploadedFile) {
+          fd.append("file", uploadedFile);
+        } else if (url) {
+          fd.append("image_url", url);
+        } else {
+          alert("No image selected. Load from URL or choose a file first.");
+          return;
+        }
+
+        setStatus("Calling /segment with box...");
+        objectLabelEl.textContent = "";
+
+        fetch("/segment", {
+          method: "POST",
+          body: fd,
+        })
+          .then((res) => {
+            if (!res.ok) {
+              throw new Error("Backend error: " + res.statusText);
+            }
+            return res.json();
+          })
+          .then((data) => {
+            setStatus("Segmentation complete.");
+            if (data.segmented_image_url) {
+              maskedImage.src = data.segmented_image_url;
+            }
+            if (data.raw_image_url) {
+              rawImage.src = data.raw_image_url;
+            }
+            if (data.object_caption) {
+              objectLabelEl.textContent = "Object: " + data.object_caption;
+            } else {
+              objectLabelEl.textContent = "Object: (no caption returned)";
+            }
+          })
+          .catch((err) => {
+            console.error(err);
+            setStatus("Error: " + err.message);
+            alert("Error calling /segment. Check console.");
+          });
+      }
+    });
+
+    // Run point segmentation
+    runPointsBtn.addEventListener("click", () => {
+      if (currentTool !== "points") return;
+      if (!img) {
+        alert("Load an image first.");
+        return;
+      }
+      if (!pointPrompts.length) {
+        alert("Add at least one point first.");
+        return;
+      }
+
       const fd = new FormData();
-      fd.append("x_min", String(x_min));
-      fd.append("y_min", String(y_min));
-      fd.append("x_max", String(x_max));
-      fd.append("y_max", String(y_max));
+      fd.append("points", JSON.stringify(pointPrompts));
 
       const url = imageUrlInput.value.trim();
       if (uploadedFile) {
@@ -304,10 +551,10 @@ def index():
         return;
       }
 
-      setStatus("Calling /segment with box...");
+      setStatus("Calling /segment-points with prompts...");
       objectLabelEl.textContent = "";
 
-      fetch("/segment", {
+      fetch("/segment-points", {
         method: "POST",
         body: fd,
       })
@@ -318,7 +565,7 @@ def index():
           return res.json();
         })
         .then((data) => {
-          setStatus("Segmentation complete.");
+          setStatus("Point-based segmentation complete.");
           if (data.segmented_image_url) {
             maskedImage.src = data.segmented_image_url;
           }
@@ -334,12 +581,59 @@ def index():
         .catch((err) => {
           console.error(err);
           setStatus("Error: " + err.message);
-          alert("Error calling /segment. Check console.");
+          alert("Error calling /segment-points. Check console.");
         });
     });
 
-    // Auto-detect layers (Florence-2 + SAM2)
+    // Tag management for auto mode
+    function renderTags() {
+      tagList.innerHTML = "";
+      tags.forEach((tag, idx) => {
+        const pill = document.createElement("span");
+        pill.className = "tag-pill";
+        pill.textContent = tag;
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = "×";
+        btn.addEventListener("click", () => {
+          tags.splice(idx, 1);
+          renderTags();
+        });
+
+        pill.appendChild(btn);
+        tagList.appendChild(pill);
+      });
+    }
+
+    addTagBtn.addEventListener("click", () => {
+      const raw = tagInput.value.trim();
+      if (!raw) return;
+      if (tags.length >= 10) {
+        alert("Max 10 tags");
+        return;
+      }
+      if (!tags.includes(raw)) {
+        tags.push(raw);
+        renderTags();
+      }
+      tagInput.value = "";
+    });
+
+    tagInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        addTagBtn.click();
+      }
+    });
+
+    // Auto-detect layers (with tags)
     autoLayersBtn.addEventListener("click", () => {
+      if (!img) {
+        alert("Load an image first.");
+        return;
+      }
+
       clearStatus();
       const fd = new FormData();
 
@@ -351,6 +645,10 @@ def index():
       } else {
         alert("No image selected. Load from URL or choose a file first.");
         return;
+      }
+
+      if (tags.length > 0) {
+        fd.append("tags", JSON.stringify(tags));
       }
 
       setStatus("Detecting layers...");
@@ -408,6 +706,9 @@ def index():
           alert("Error calling /auto-layers. Check console.");
         });
     });
+
+    // Init
+    updateToolUI();
   </script>
 </body>
 </html>
@@ -420,8 +721,6 @@ def _image_bytes_to_data_url(data: bytes, suffix: str = ".png") -> str:
     """
     Write uploaded bytes to a temp file and use fal_client.encode_file()
     to get a data URL that can be passed as image_url.
-
-    This avoids needing a public CDN URL for local uploads.
     """
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         tmp.write(data)
@@ -437,7 +736,7 @@ def _image_bytes_to_data_url(data: bytes, suffix: str = ".png") -> str:
     return data_url
 
 
-# ---------- Segmentation endpoint (URL OR upload, manual box) ----------
+# ---------- Manual box segmentation ----------
 
 @app.post("/segment")
 async def segment(
@@ -448,18 +747,6 @@ async def segment(
     image_url: Optional[str] = Form(None),
     file: Optional[UploadFile] = File(None),
 ):
-    """
-    Accepts either:
-      - image_url (form field), OR
-      - file upload (form file)
-    plus box coordinates.
-
-    Returns:
-      - segmented_image_url (masked/cutout with SAM2)
-      - raw_image_url (raw mask visualization)
-      - object_caption (short text caption of the segmented object)
-    """
-    # Decide which image to use:
     if file is not None:
         data = await file.read()
         if not data:
@@ -483,7 +770,6 @@ async def segment(
         "y_max": y_max,
     }
 
-    # 1) Masked/cutout image (apply_mask = True)
     masked_response = fal_client.run(
         "fal-ai/sam2/image",
         arguments={
@@ -506,7 +792,6 @@ async def segment(
             },
         )
 
-    # 2) Raw mask image (apply_mask = False)
     raw_response = fal_client.run(
         "fal-ai/sam2/image",
         arguments={
@@ -519,7 +804,6 @@ async def segment(
     raw_info = raw_response.get("image") or {}
     raw_url = raw_info.get("url")
 
-    # 3) Caption the segmented object using a vision-language model
     object_caption = None
     try:
         caption_response = fal_client.run(
@@ -529,7 +813,6 @@ async def segment(
                 "prompt": "In a short noun phrase, what is the main object in this image?",
             },
         )
-        # Schema is usually { "output": "..."} for captioning-like endpoints
         object_caption = caption_response.get("output")
     except Exception:
         object_caption = None
@@ -544,22 +827,177 @@ async def segment(
     }
 
 
-# ---------- Auto-layer endpoint (Florence-2 detection + SAM2 refinement) ----------
+# ---------- Point-based segmentation (multi-point click) ----------
+
+@app.post("/segment-points")
+async def segment_points(
+    points: str = Form(...),
+    image_url: Optional[str] = Form(None),
+    file: Optional[UploadFile] = File(None),
+):
+    """
+    Segment using multiple point prompts:
+      - `points` is a JSON array of {x, y, label} from the UI.
+      - label: 1 = foreground, 0 = background.
+    """
+    try:
+        raw_points = json.loads(points)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON in 'points'")
+
+    if not isinstance(raw_points, list) or not raw_points:
+        raise HTTPException(status_code=400, detail="'points' must be a non-empty JSON array")
+
+    prompts = []
+    for p in raw_points:
+        try:
+            x = int(p["x"])
+            y = int(p["y"])
+            label = int(p.get("label", 1))
+        except Exception:
+            raise HTTPException(status_code=400, detail="Each point must have numeric x, y, label")
+        prompts.append(
+            {
+                "x": x,
+                "y": y,
+                "label": 1 if label == 1 else 0,
+                "frame_index": 0,
+            }
+        )
+
+    if file is not None:
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        image_url_to_use = _image_bytes_to_data_url(
+            data,
+            suffix=os.path.splitext(file.filename or "upload.png")[1] or ".png",
+        )
+    elif image_url:
+        image_url_to_use = image_url
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Either 'image_url' form field or 'file' upload is required.",
+        )
+
+    masked_response = fal_client.run(
+        "fal-ai/sam2/image",
+        arguments={
+            "image_url": image_url_to_use,
+            "prompts": prompts,
+            "apply_mask": True,
+            "output_format": "png",
+        },
+    )
+
+    masked_info = masked_response.get("image") or {}
+    segmented_url = masked_info.get("url")
+
+    if not segmented_url:
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": "No segmented image URL in fal response (masked, points)",
+                "raw": masked_response,
+            },
+        )
+
+    raw_response = fal_client.run(
+        "fal-ai/sam2/image",
+        arguments={
+            "image_url": image_url_to_use,
+            "prompts": prompts,
+            "apply_mask": False,
+            "output_format": "png",
+        },
+    )
+    raw_info = raw_response.get("image") or {}
+    raw_url = raw_info.get("url")
+
+    object_caption = None
+    try:
+        caption_response = fal_client.run(
+            "fal-ai/moondream-next",
+            arguments={
+                "image_url": segmented_url,
+                "prompt": "In a short noun phrase, what is the main object in this image?",
+            },
+        )
+        object_caption = caption_response.get("output")
+    except Exception:
+        object_caption = None
+
+    return {
+        "segmented_image_url": segmented_url,
+        "raw_image_url": raw_url,
+        "object_caption": object_caption,
+        "input_image_url": image_url_to_use,
+        "prompts_used": prompts,
+        "width": masked_info.get("width"),
+        "height": masked_info.get("height"),
+    }
+
+
+# ---------- Auto-layer endpoint (Florence-2 detection + SAM2 refinement + tags) ----------
+
+def _expand_tag_strings(tag_strings: List[str]) -> List[str]:
+    """
+    Take raw tag strings like "dogs", "face", "people" and produce
+    a list of lowercase substrings to match against detector labels.
+
+    Includes some simple singular/plural handling and synonyms.
+    """
+    synonyms = {
+        "people": ["person"],
+        "person": ["person"],
+        "human": ["person"],
+        "humans": ["person"],
+        "man": ["person"],
+        "men": ["person"],
+        "woman": ["person"],
+        "women": ["person"],
+        "face": ["person", "face"],
+        "faces": ["person", "face"],
+        "dog": ["dog"],
+        "dogs": ["dog"],
+        "cat": ["cat"],
+        "cats": ["cat"],
+        "car": ["car"],
+        "cars": ["car"],
+    }
+
+    out: List[str] = []
+    for raw in tag_strings:
+        t = str(raw).lower().strip()
+        if not t:
+            continue
+        if t in synonyms:
+            out.extend(synonyms[t])
+        else:
+            out.append(t)
+            if t.endswith("s") and len(t) > 1:
+                out.append(t[:-1])
+    # dedupe
+    return list(dict.fromkeys(out))
+
 
 @app.post("/auto-layers")
 async def auto_layers(
     image_url: Optional[str] = Form(None),
     file: Optional[UploadFile] = File(None),
     max_candidates: int = 8,
+    tags: Optional[str] = Form(None),
 ):
     """
     Automatically propose object layers:
 
       1. Run Florence-2 object detection on the image to get bounding boxes.
-      2. For the top N detections, run SAM2 (box prompt) to get cutouts.
-      3. Return candidate layers with labels, confidences, bboxes, and cutout URLs.
+      2. Optionally filter detections by tag-based label filters (dogs, face, people, etc).
+      3. For the remaining boxes, run SAM2 (box prompt) to get cutouts.
+      4. Return candidate layers with labels, confidences, bboxes, and cutout URLs.
 
-    This is your "smart layering" prototype.
+    If `tags` is omitted or empty, all detected objects are considered (as before).
     """
     # Decide which image to use:
     if file is not None:
@@ -578,8 +1016,20 @@ async def auto_layers(
             detail="Either 'image_url' form field or 'file' upload is required.",
         )
 
-    # 1) Run Florence-2 object detection on the image
-    # Output schema for bounding boxes: "results": {"bboxes": [ {x, y, w, h, label, ...}, ... ]} 
+    # Parse tags (JSON array of strings) from the form field, if provided
+    tag_strings: List[str] = []
+    if tags:
+        try:
+            parsed = json.loads(tags)
+            if isinstance(parsed, list):
+                tag_strings = [str(t) for t in parsed if str(t).strip()]
+        except Exception:
+            # If tags are malformed, just ignore and treat as no tags
+            tag_strings = []
+
+    expanded_tags = _expand_tag_strings(tag_strings)
+    tag_filter_active = len(expanded_tags) > 0
+
     florence_response: Dict[str, Any] = fal_client.run(
         "fal-ai/florence-2-large/object-detection",
         arguments={"image_url": image_url_to_use},
@@ -591,17 +1041,27 @@ async def auto_layers(
     if not bboxes:
         return {"candidates": [], "image_url": image_url_to_use}
 
-    # Sort by confidence / score if available, descending
     def _score(b):
         return float(b.get("score") or b.get("confidence") or 1.0)
 
-    bboxes_sorted = sorted(bboxes, key=_score, reverse=True)
-    bboxes_sorted = bboxes_sorted[: max_candidates]
+    # Optional label-based filtering using tags
+    if tag_filter_active:
+        filtered = []
+        for b in bboxes:
+            label = str(b.get("label", "")).lower()
+            if any(sub in label for sub in expanded_tags):
+                filtered.append(b)
+        bboxes = filtered
+
+    if not bboxes:
+        # No detections matched the tags
+        return {"candidates": [], "image_url": image_url_to_use}
+
+    bboxes_sorted = sorted(bboxes, key=_score, reverse=True)[:max_candidates]
 
     candidates = []
 
-    for idx, box in enumerate(bboxes_sorted):
-        # Florence bbox fields: x, y, w, h, label 
+    for box in bboxes_sorted:
         x = float(box.get("x", 0.0))
         y = float(box.get("y", 0.0))
         w = float(box.get("w", 0.0))
@@ -622,7 +1082,6 @@ async def auto_layers(
             "y_max": y_max,
         }
 
-        # 2) Refine with SAM2 to get a nice cutout
         try:
             sam_response = fal_client.run(
                 "fal-ai/sam2/image",
@@ -639,7 +1098,6 @@ async def auto_layers(
             cutout_url = None
 
         if not cutout_url:
-            # Skip if segmentation failed
             continue
 
         candidates.append(
@@ -660,6 +1118,7 @@ async def auto_layers(
     return {
         "candidates": candidates,
         "image_url": image_url_to_use,
+        "applied_tags": tag_strings,
     }
 
 
